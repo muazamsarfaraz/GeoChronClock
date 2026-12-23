@@ -1,0 +1,121 @@
+# Added by the portfolio's security-upgrade job. Builds and tests the code before and after a security upgrade, on
+# GitHub's machines, with no secrets and read-only access. It only runs for branches named security-upgrades/...
+name: Security upgrade check
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  check:
+    if: startsWith(github.head_ref, 'security-upgrades/')
+    name: Security upgrade
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Build and test, before and after
+        env:
+          CI: "1"
+          OLD: ${{ github.event.pull_request.base.sha }}
+          NEW: ${{ github.event.pull_request.head.sha }}
+          PARTS: >-
+            [{"folder": ".", "docker": "Dockerfile", "list": "", "tests": false, "page": "/"}]
+        run: |
+          command -v uv >/dev/null || pipx install uv >/dev/null
+          cat > "$RUNNER_TEMP/judge.py" <<'JUDGE'
+          import json, os, re, shlex, subprocess, sys, time
+          PARTS = json.loads(os.environ["PARTS"])
+
+          def sh(cmd, cwd, limit):
+              try:
+                  p = subprocess.run(["bash", "-c", cmd], cwd=cwd, timeout=limit, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                  out, rc = p.stdout, p.returncode
+              except subprocess.TimeoutExpired as e:
+                  out, rc = e.stdout or b"", 124
+              out = re.sub(r"\x1b\[[0-9;]*m", "", out.decode("utf-8", "replace"))
+              print(out[-7000:], flush=True)
+              return rc, out
+
+          def count(out):
+              """(passed, failed) from pytest, vitest, jest or node's own test runner."""
+              good = re.findall(r"(\d+) passed", out) or re.findall(r"(?m)^# pass (\d+)", out)
+              bad = re.findall(r"(\d+) (?:failed|errors?)\b", out) or re.findall(r"(?m)^# fail (\d+)", out)
+              return (int(good[-1]) if good else 0), sum(map(int, bad[-2:])) if bad else 0
+
+          VERSION = {}  # the Python each list installs on, found with the old code and kept for the new
+
+          def install(where, f, l, extra=""):
+              said = "".join(open(os.path.join(f, n)).read() for n in (".python-version", "runtime.txt") if os.path.exists(os.path.join(f, n)))
+              for v in [VERSION[f, l]] if (f, l) in VERSION else dict.fromkeys(re.findall(r"3\.\d+", said)[:1] + ["3.12", "3.13", "3.11"]):
+                  rc, _ = sh(f"rm -rf {where} && uv venv -q --python {v} {where} && uv pip install -q --python {where} -r {l} {extra}", f, 900)
+                  if rc == 0:
+                      VERSION[f, l] = v
+                      return True
+              return False
+
+          def answers(f, path):
+              """Start the built site and ask for a page. The status code it gives, or 0."""
+              sh("docker rm -f app >/dev/null 2>&1; docker run -d --name app --network host -e PORT=8080 -e HOSTNAME=0.0.0.0 built", f, 60)
+              _, seen = sh("docker inspect --format '{{json .Config.ExposedPorts}}' built", f, 20)
+              ports, code = ["8080", *(x for x in re.findall(r"(\d+)/tcp", seen) if x != "8080")], 0
+              for _ in range(12):
+                  time.sleep(4)
+                  for port in ports:
+                      for page in dict.fromkeys([path, "/"]):
+                          got = subprocess.run(["curl", "-s", "-o", "/dev/null", "-m", "8", "-w", "%{http_code}", f"http://127.0.0.1:{port}{page}"], stdout=subprocess.PIPE).stdout.decode()
+                          code = max(code, int(got or 0))
+                          if 200 <= int(got or 0) < 400:
+                              sh("docker rm -f app >/dev/null", f, 60)
+                              return int(got)
+              sh("docker logs --tail 25 app 2>&1; docker rm -f app >/dev/null", f, 60)
+              return code
+
+          def attempt(label, ref):
+              subprocess.run(["git", "checkout", "-q", "-f", ref], check=True)
+              subprocess.run(["git", "clean", "-qfdx"], check=True)
+              res = {}
+              for p in PARTS:
+                  f, l = p["folder"], shlex.quote(p["list"])
+                  print(f"::group::{label} the upgrade: build {f} ({p['list']})", flush=True)
+                  if p["docker"]:
+                      rc, _ = sh(f"docker build -t built -f {shlex.quote(p['docker'])} .", f, 1500)
+                  elif p["list"] == "package-lock.json":
+                      rc, _ = sh("npm ci --no-audit --no-fund && npm run build --if-present", f, 1200)
+                  else:
+                      rc = 0 if install("/tmp/build", f, l) else 1
+                  up = answers(f, p["page"]) if p["docker"] and rc == 0 else 0
+                  print("::endgroup::", flush=True)
+                  good = bad = 0
+                  if p["tests"]:
+                      print(f"::group::{label} the upgrade: tests in {f}", flush=True)
+                      if p["list"] == "package-lock.json":
+                          _, out = sh("npm ci --no-audit --no-fund >/dev/null && npm test", f, 900)
+                      else:
+                          more = " ".join(f"-r {x}" for x in ("requirements-dev.txt", "requirements-test.txt") if x != p["list"] and os.path.exists(os.path.join(f, x)))
+                          out = sh("/tmp/t/bin/python -m pytest -q --no-header -p no:cacheprovider --continue-on-collection-errors", f, 900)[1] if install("/tmp/t", f, l, "pytest pytest-asyncio httpx " + more) or install("/tmp/t", f, l, "pytest pytest-asyncio httpx") else ""
+                      good, bad = count(out)
+                      print("::endgroup::", flush=True)
+                  res[f + "|" + p["list"] + "|" + p["docker"]] = (rc == 0, good, bad, up)
+              return res
+
+          old, new = attempt("before", os.environ["OLD"]), attempt("after", os.environ["NEW"])
+          broke, unsure, lines = [], [], []
+          for k in new:
+              (b0, g0, f0, u0), (b1, g1, f1, u1), name = old[k], new[k], k.split("|")[0].replace(".", "The project", 1) if k.startswith(".|") else k.split("|")[0]
+              lines.append(f"| {name} | {'builds' if b0 else 'does not build'} | {'builds' if b1 else 'does not build'} | {g0} passed, {f0} failed | {g1} passed, {f1} failed | {u0 or '-'} | {u1 or '-'} |")
+              if b0 and not b1: broke.append(f"{name} no longer builds")
+              elif not b1: unsure.append(f"{name} does not build on GitHub even without this upgrade")
+              if 200 <= u0 < 400 and not 200 <= u1 < 400: broke.append(f"{name} started and answered before, and does not now")
+              if g1 < g0 or f1 > f0: broke.append(f"{name}: tests went from {g0} passed, {f0} failed to {g1} passed, {f1} failed")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+              s.write("| Part | Before | After | Tests before | Tests after | Page before | Page after |\n|---|---|---|---|---|---|---|\n" + "\n".join(lines) + "\n")
+          if broke: print("::error title=The upgrade broke something::" + "; ".join(broke)); sys.exit(1)
+          if unsure: print("::error title=Not proven::" + "; ".join(unsure)); sys.exit(1)
+          ran, up = sum(v[1] for v in new.values()), any(200 <= v[3] < 400 for v in new.values())
+          said = ["it builds"] + (["it starts and answers"] if up else []) + ([f"{ran} tests pass and none got worse"] if ran else ["its tests could not run here" if any(p["tests"] for p in PARTS) else "it has no tests"])
+          print(f"::notice title={'Same as before' if ran or up else 'Only the build is proven'}::" + "; ".join(said))
+          JUDGE
+          python3 "$RUNNER_TEMP/judge.py"
